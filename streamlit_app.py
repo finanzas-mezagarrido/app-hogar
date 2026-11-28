@@ -8,7 +8,8 @@ Stock del hogar
   - Revisar artículos: aprobar lo que se propuso desde la pantalla de stock.
 Finanzas
   - Margen del mes: cuánto queda de cada partida del presupuesto (tope − cuotas viejas
-    de la Amex − gastado), con semáforo; registro rápido de gastos en efectivo.
+    de la Amex − gastado), con semáforo; caja y deuda de tarjeta; registro rápido de
+    gastos en efectivo.
   - Pendientes: clasificar gastos e identificar ingresos que el sistema no reconoció.
   - Resumen del año: ingreso, gasto y ahorro por mes, con el gasto por grupo.
   - Importar: carga el ledger del sistema de la carpeta Finanzas (solo administrador).
@@ -766,14 +767,85 @@ def vista_movimientos(mes: dt.date):
                 hide_index=True, width="stretch")
 
 
+def vista_caja():
+    """Caja del mes y deuda de tarjeta: el puente entre el gasto contable y la plata que sale."""
+    h = hoy()
+    deuda = pedir(lambda: cliente.rpc("deuda_tarjeta_al", {"p_fecha": h.isoformat()}).execute().data) or []
+    hist = pedir(lambda: cliente.rpc("caja_mensual").execute().data) or []
+
+    st.markdown("#### Tarjetas hoy")
+    limite = (h - dt.timedelta(days=40)).isoformat()
+    viejas = [d for d in deuda if d["fecha_cierre"] < limite]
+    deuda = [d for d in deuda if d["fecha_cierre"] >= limite]
+    if not deuda:
+        st.info("Todavía no hay resúmenes de tarjeta recientes cargados.")
+    else:
+        exigible = sum(d["exigible"] for d in deuda)
+        flotante = sum(d["flotante"] for d in deuda)
+        cuotas = sum(d["cuotas_a_facturar"] or 0 for d in deuda)
+        a, b = st.columns(2)
+        a.metric("Resumen cerrado a pagar", gs(exigible))
+        b.metric("Consumido desde el cierre", gs(flotante))
+        st.caption(
+            f"Deuda de tarjeta hoy: Gs {gs(exigible + flotante)} · cuotas por facturar aparte: Gs {gs(cuotas)}. "
+            "Los pagos hechos después del último cierre se ven recién con el resumen siguiente."
+        )
+        st.dataframe(
+            [{"Tarjeta": d["tarjeta"], "Cerró": fecha_corta(d["fecha_cierre"]), "Vence": fecha_corta(d["fecha_vencimiento"]),
+              "A pagar": gs(d["exigible"]), "Financiado del anterior": gs(d["saldo_financiado"] or 0),
+              "Desde el cierre": gs(d["flotante"])}
+             for d in sorted(deuda, key=lambda d: -d["exigible"]) if d["exigible"] or d["flotante"]],
+            hide_index=True, width="stretch")
+        if viejas:
+            st.caption("Sin resumen reciente (no se suman): " + ", ".join(
+                f"{d['tarjeta']} (último cierre {fecha_corta(d['fecha_cierre'])})" for d in viejas) + ".")
+        financiado = sum(max(0, d["saldo_financiado"] or 0) for d in deuda)
+        if financiado:
+            st.warning(f"Del resumen anterior quedaron Gs {gs(financiado)} sin pagar: esa parte paga intereses.")
+
+    st.markdown("#### Mes a mes")
+    if not hist:
+        return
+    filas = []
+    for f in hist:
+        m = dt.date.fromisoformat(f["mes"][:10])
+        filas.append({
+            "Mes": f"{MESES_ES[m.month - 1][:3]} {m.year}",
+            "Gasto (fecha de compra)": gs(f["gasto"]),
+            "Salida de caja (por ciclo)": gs(f["salida_caja_ciclo"]),
+            "Quedó financiado": gs(max(0, f["saldo_financiado"] or 0)),
+            "Completo": "sí" if f["completo"] else "parcial",
+        })
+    st.dataframe(filas, hide_index=True, width="stretch")
+    st.caption(
+        "Gasto: lo consumido en el mes, por fecha de compra (la contabilidad de siempre). "
+        "Salida de caja por ciclo: pagos de tarjeta imputados al mes en que cerró el resumen que cancelan, "
+        "más lo pagado directo desde las cuentas. «Quedó financiado»: parte del resumen que no se pagó y pasa a "
+        "pagar intereses. «Parcial»: falta el resumen siguiente de alguna tarjeta."
+    )
+    with st.expander("Control: por fecha de pago"):
+        st.dataframe(
+            [{"Mes": f["mes"][:7], "Cargos con tarjeta": gs(f["cargos_tarjeta"]), "Pagos de tarjeta": gs(f["pagos_tarjeta"]),
+              "Deuda a fin de mes": gs(f["deuda_fin"]), "Variación": gs(f["variacion_deuda"]), "Residuo": gs(f["residuo"])}
+             for f in hist],
+            hide_index=True, width="stretch")
+        st.caption(
+            "Cargos con tarjeta − pagos de tarjeta = variación de la deuda. Si el residuo no es cero falta o sobra un dato. "
+            "Por fecha de pago la caja salta según el día en que se pagó (el 31 o el 1): por eso el resultado se lee por ciclo."
+        )
+
+
 def pantalla_margen():
+    vista = st.segmented_control("Vista", ["Margen", "Caja", "Registrar", "Movimientos"], default="Margen",
+                                 key="vista_margen", label_visibility="collapsed") or "Margen"
+    if vista == "Caja":
+        vista_caja()
+        return
     meses = meses_con_presupuesto()
     if not meses:
         st.info("Todavía no hay presupuesto cargado.")
         return
     mes = elegir_mes(meses)
-    vista = st.segmented_control("Vista", ["Margen", "Registrar", "Movimientos"], default="Margen",
-                                 key="vista_margen", label_visibility="collapsed") or "Margen"
     if vista == "Margen":
         vista_margen(mes)
     elif vista == "Registrar":
