@@ -730,22 +730,28 @@ def vista_movimientos(mes: dt.date):
     if st.session_state.get("aviso"):
         st.error(st.session_state.pop("aviso"))
     movs = pedir(lambda: cliente.table("v_gastos_presupuesto")
-                 .select("id,fecha,importe,texto_extracto,cuenta_nombre,partida_id,es_cuota_heredada,es_retiro")
+                 .select("id,fecha,importe,texto_extracto,cuenta_nombre,partida_id,es_cuota_heredada,es_retiro,portador")
                  .eq("mes", mes.isoformat()).order("fecha", desc=True).execute().data) or []
     movs = [m for m in movs if not m["es_cuota_heredada"]]
-    filtro = st.selectbox("Partida", ["Todas"] + [p["nombre"] for p in partidas], key="filtro_movs",
-                          label_visibility="collapsed")
+    a, b = st.columns([3, 2])
+    filtro = a.selectbox("Partida", ["Todas"] + [p["nombre"] for p in partidas], key="filtro_movs",
+                         label_visibility="collapsed")
+    quien = b.selectbox("Quién", ["Todos", "Fabián", "Sofía", "Cuenta", "Sin dato"], key="filtro_quien",
+                        label_visibility="collapsed")
     if filtro != "Todas":
         movs = [m for m in movs if nombres.get(m["partida_id"]) == filtro]
+    if quien != "Todos":
+        movs = [m for m in movs if (m.get("portador") or "Sin dato") == quien]
     if not movs:
         st.info("No hay gastos cargados en este mes para esa partida.")
     else:
         st.caption(f"{len(movs)} gasto(s) · Gs {gs(sum(m['importe'] for m in movs))}. Si alguno está en la partida equivocada, cambiala acá.")
-        n = ver_mas(f"pag_movs_{mes}_{filtro}", len(movs), 25)
+        n = ver_mas(f"pag_movs_{mes}_{filtro}_{quien}", len(movs), 25)
         lista = [p["nombre"] for p in partidas]
         for m in movs[:n]:
             with st.container(border=True):
-                st.markdown(f"**Gs {gs(m['importe'])}** · {fecha_corta(m['fecha'])} · {m['cuenta_nombre']}")
+                quien_txt = f" · {m['portador']}" if m.get("portador") else ""
+                st.markdown(f"**Gs {gs(m['importe'])}** · {fecha_corta(m['fecha'])} · {m['cuenta_nombre']}{quien_txt}")
                 st.caption(m.get("texto_extracto") or "Sin descripción")
                 if m["es_retiro"]:
                     st.caption("Retiro de cajero: lo que no se detalle con «Registrar» cuenta como sin clasificar.")
@@ -754,7 +760,7 @@ def vista_movimientos(mes: dt.date):
                 st.session_state[f"part_{m['id']}"] = actual
                 st.selectbox("Partida", lista, key=f"part_{m['id']}", label_visibility="collapsed",
                              on_change=al_cambiar_partida, args=(m["id"], mapa))
-        boton_ver_mas(f"pag_movs_{mes}_{filtro}", n, len(movs), 25)
+        boton_ver_mas(f"pag_movs_{mes}_{filtro}_{quien}", n, len(movs), 25)
 
     cuotas = pedir(lambda: cliente.table("cuotas_heredadas").select("partida_id,comercio,cuota,importe,estimado")
                    .eq("mes", mes.isoformat()).execute().data) or []
@@ -889,6 +895,41 @@ def pantalla_resumen():
         with st.expander(f"{grupo} — {gs(subtotal)}  ({100 * subtotal / total:.0f} %)"):
             for i in sorted(items, key=lambda i: -i["gasto"]):
                 st.write(f"- {i['categoria']}: {gs(i['gasto'])}  ·  {i['movimientos']} mov.")
+
+    st.markdown("#### Quién gastó")
+    st.caption(
+        "Portador de cada gasto con tarjeta: Fabián (tarjetas principales), Sofía (adicionales a su nombre) "
+        "y Cuenta (seguro de deuda e intereses). «Sin dato»: débitos y transferencias de las cuentas bancarias y efectivo."
+    )
+    pp = pedir(lambda: cliente.table("v_gasto_portador").select("mes,portador,gasto").execute().data) or []
+    if pp:
+        orden = ["Fabián", "Sofía", "Cuenta", "Sin dato (cuenta bancaria o efectivo)"]
+        tabla_p = {}
+        for f in pp:
+            fila = tabla_p.setdefault(f["mes"][:7], {k: 0 for k in orden})
+            fila[f["portador"]] = fila.get(f["portador"], 0) + f["gasto"]
+        filas_p = []
+        for m_ in sorted(tabla_p):
+            v = tabla_p[m_]
+            tarjetas = v["Fabián"] + v["Sofía"] + v["Cuenta"]
+            filas_p.append({"Mes": m_, "Fabián": gs(v["Fabián"]), "Sofía": gs(v["Sofía"]), "Cuenta": gs(v["Cuenta"]),
+                            "Sin dato": gs(v["Sin dato (cuenta bancaria o efectivo)"]),
+                            "% Sofía en tarjetas": f"{100 * v['Sofía'] / tarjetas:.0f} %" if tarjetas else ""})
+        st.dataframe(filas_p, hide_index=True, width="stretch")
+        det = pedir(lambda: cliente.table("v_gasto_portador").select("portador,categoria,gasto")
+                    .eq("mes", f"{mes}-01").execute().data) or []
+        if det:
+            with st.expander(f"Categorías por portador en {mes}"):
+                cats_p = {}
+                for f in det:
+                    c_ = cats_p.setdefault(f["categoria"], {"Fabián": 0, "Sofía": 0, "Otros": 0})
+                    clave = f["portador"] if f["portador"] in ("Fabián", "Sofía") else "Otros"
+                    c_[clave] += f["gasto"]
+                st.dataframe(
+                    [{"Categoría": k, "Fabián": gs(v["Fabián"]), "Sofía": gs(v["Sofía"]), "Cuentas y otros": gs(v["Otros"])}
+                     for k, v in sorted(cats_p.items(), key=lambda kv: -sum(kv[1].values()))],
+                    hide_index=True, width="stretch")
+
 
 
 COLUMNAS_LEDGER = [
