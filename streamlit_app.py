@@ -938,6 +938,8 @@ COLUMNAS_LEDGER = [
     "cuota_n", "cuota_total", "estado", "fecha_cobro", "archivo_origen", "ambito", "capital",
     "interes_deuda", "tipo_gasto",
 ]
+# Columnas que el ledger trae desde el 30/11/2026; un ledger anterior se puede cargar igual.
+COLUMNAS_OPCIONALES = ["portador"]
 
 
 def pantalla_importar():
@@ -953,7 +955,8 @@ def pantalla_importar():
         return
     try:
         lector = csv.DictReader(io.StringIO(archivo.getvalue().decode("utf-8-sig")))
-        filas = [{c: (f.get(c) or "") for c in COLUMNAS_LEDGER} for f in lector]
+        opcionales = [c for c in COLUMNAS_OPCIONALES if c in (lector.fieldnames or [])]
+        filas = [{c: (f.get(c) or "") for c in COLUMNAS_LEDGER + opcionales} for f in lector]
         faltan = [c for c in COLUMNAS_LEDGER if c not in (lector.fieldnames or [])]
     except Exception as e:  # noqa: BLE001
         st.error(f"No se pudo leer el archivo ({type(e).__name__}).")
