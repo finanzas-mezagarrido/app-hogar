@@ -4,7 +4,7 @@ Stock del hogar
   - Stock: quien está en la casa marca cada artículo como "Hay", "Queda poco"
     o "Falta", cuando quiere.
   - Faltantes: la familia ve lo marcado y decide qué se compra.
-  - Lista de compras: lo decidido, a la vista de todos.
+  - Lista de compras: los fijos de la semana (sin chequeo) y lo decidido, a la vista de todos.
   - Revisar artículos: aprobar lo que se propuso desde la pantalla de stock.
 Finanzas
   - Margen del mes: cuánto queda de cada partida del presupuesto (tope − cuotas viejas
@@ -93,12 +93,14 @@ def leer_stock():
     grupos = pedir(lambda: cliente.table("stock_grupos").select("id, nombre, orden").order("orden").execute().data)
     articulos = pedir(
         lambda: cliente.table("stock_articulos")
-        .select("id, nombre, grupo_id, subgrupo, sinonimos, pendiente_revision")
+        .select("id, nombre, grupo_id, subgrupo, sinonimos, pendiente_revision, fijo_semanal")
         .eq("activo", True)
         .order("nombre")
         .execute()
         .data
     )
+    # Los fijos semanales se compran todas las semanas: no pasan por el chequeo
+    articulos = [a for a in articulos if not a.get("fijo_semanal")]
     abiertos = pedir(
         lambda: cliente.table("stock_reportes")
         .select("id, articulo_id, estado, reportado_en")
@@ -270,20 +272,89 @@ def pantalla_faltantes():
             )
 
 
+def al_tildar_fijo(articulo_id: int, semana: str, compra_id):
+    marcado = st.session_state.get(f"fijo_{articulo_id}")
+    try:
+        if marcado and compra_id is None:
+            pedir(lambda: cliente.table("compra_fijos").insert({"semana": semana, "articulo_id": articulo_id}).execute())
+        elif not marcado and compra_id is not None:
+            pedir(lambda: cliente.table("compra_fijos").delete().eq("id", compra_id).execute())
+    except Exception as e:  # noqa: BLE001
+        st.session_state.aviso = f"No se pudo guardar ({type(e).__name__}). Probá de nuevo."
+
+
+def editar_fijos():
+    """La familia define qué se compra todas las semanas y en qué cantidad."""
+    with st.expander("Cambiar los fijos semanales"):
+        arts = pedir(
+            lambda: cliente.table("stock_articulos")
+            .select("id, nombre, fijo_semanal, cantidad_estandar")
+            .eq("activo", True).order("nombre").execute().data
+        ) or []
+        st.caption("Tildá lo que se compra todas las semanas y escribí la cantidad. Lo que no esté tildado va por el chequeo de stock.")
+        filas = [{"Artículo": a["nombre"], "Fijo": bool(a["fijo_semanal"]), "Cantidad por semana": a.get("cantidad_estandar") or ""} for a in arts]
+        nuevo = st.data_editor(
+            filas, key="editor_fijos", hide_index=True, width="stretch",
+            disabled=["Artículo"],
+            column_config={"Fijo": st.column_config.CheckboxColumn(width="small")},
+        )
+        if st.button("Guardar cambios", key="guardar_fijos", width="stretch"):
+            cambios = 0
+            for a, n in zip(arts, nuevo):
+                cant = (n["Cantidad por semana"] or "").strip() or None
+                if bool(n["Fijo"]) != bool(a["fijo_semanal"]) or cant != (a.get("cantidad_estandar") or None):
+                    pedir(lambda a=a, n=n, cant=cant: cliente.table("stock_articulos")
+                          .update({"fijo_semanal": bool(n["Fijo"]), "cantidad_estandar": cant}).eq("id", a["id"]).execute())
+                    cambios += 1
+            st.success(f"{cambios} cambio(s) guardados." if cambios else "No había cambios.")
+            if cambios:
+                st.rerun()
+
+
 def pantalla_lista():
-    """Lista de compras: lo que la familia decidió comprar. La ven todos."""
-    filas = [f for f in leer_faltantes() if f.get("decision") == "comprar"]
+    """Lista de compras: los fijos de la semana más lo que la familia decidió comprar. La ven todos."""
     if st.session_state.get("aviso"):
         st.error(st.session_state.pop("aviso"))
-    if not filas:
-        st.info("Todavía no hay nada decidido para comprar.")
-        return
     familia = rol in ("admin", "familia")
-    st.caption(
-        f"{len(filas)} artículo(s) para comprar."
-        + (" Tildá lo que ya se compró." if familia else " Cuando llegue la compra, marcá «Hay» en Stock.")
+    fijos = sorted(
+        pedir(lambda: cliente.table("v_fijos_semana").select("*").execute().data) or [],
+        key=lambda x: (x["orden"], x.get("subgrupo") or "", x["articulo"]),
     )
+    filas = [f for f in leer_faltantes() if f.get("decision") == "comprar"]
     texto = ["Lista de compras"]
+
+    if fijos:
+        faltan = sum(1 for f in fijos if not f["comprado"])
+        st.subheader("Fijos de la semana")
+        st.caption(
+            f"Se compran todas las semanas, sin chequeo. Faltan {faltan} de {len(fijos)}."
+            + (" Tildá lo que ya se compró." if familia else "")
+        )
+        texto.append("\nFIJOS DE LA SEMANA")
+        grupo = None
+        for f in fijos:
+            if f["grupo"] != grupo:
+                grupo = f["grupo"]
+                st.markdown(f"**{grupo}**")
+            linea = f["articulo"] + (f" — {f['cantidad_estandar']}" if f.get("cantidad_estandar") else "")
+            if not f["comprado"]:
+                texto.append(f"- {linea}")
+            if familia:
+                st.session_state[f"fijo_{f['articulo_id']}"] = bool(f["comprado"])
+                st.checkbox(linea, key=f"fijo_{f['articulo_id']}", on_change=al_tildar_fijo,
+                            args=(f["articulo_id"], f["semana"], f.get("compra_id")))
+            else:
+                st.write(("✓ " if f["comprado"] else "- ") + linea)
+
+    st.subheader("Reposición de stock")
+    if not filas:
+        st.info("No hay nada de la despensa decidido para comprar.")
+    else:
+        st.caption(
+            f"{len(filas)} artículo(s) para comprar."
+            + (" Tildá lo que ya se compró." if familia else " Cuando llegue la compra, marcá «Hay» en Stock.")
+        )
+        texto.append("\nREPOSICIÓN")
     grupo = None
     for f in filas:
         if f["grupo"] != grupo:
@@ -300,6 +371,8 @@ def pantalla_lista():
             st.write(f"- {linea}")
     with st.expander("Lista en texto, para copiar y enviar"):
         st.code("\n".join(texto), language=None)
+    if familia:
+        editar_fijos()
 
 
 def pantalla_revisar():
